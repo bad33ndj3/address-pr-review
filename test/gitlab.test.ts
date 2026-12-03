@@ -62,6 +62,11 @@ describe('hunkUpTo', () => {
     expect(hunkUpTo(patch, 22)).toBe('@@ -20,2 +21,2 @@\n x\n+y');
   });
 
+  it('cuts the hunk at a deleted line when asked for the old side', () => {
+    expect(hunkUpTo(patch, 2, 'old')).toBe('@@ -1,3 +1,4 @@\n a\n-b');
+    expect(hunkUpTo(patch, 3, 'old')).toBe('@@ -1,3 +1,4 @@\n a\n-b\n+c\n+d\n e');
+  });
+
   it('is empty for lines outside the diff', () => {
     expect(hunkUpTo(patch, 10)).toBe('');
     expect(hunkUpTo(null, 3)).toBe('');
@@ -145,4 +150,52 @@ describe('GlabGitLab', () => {
     expect(calls.filter((args) => args.includes('POST'))).toEqual([]);
   });
 
+  describe('diff context of a discussion', () => {
+    const base = { base_sha: 'b1', start_sha: 's1', head_sha: 'h1' };
+    const version = (id: number, head: string) => ({ id, head_commit_sha: head, base_commit_sha: 'b1', start_commit_sha: 's1' });
+    // The commented version has the line at 2; the latest push inserted a line above it.
+    const oldDiff = '@@ -1,2 +1,2 @@\n keep\n+commented line\n';
+    const newDiff = '@@ -1,3 +1,3 @@\n keep\n+unrelated new line\n+commented line\n';
+    const fileDiff = (diff: string) => ({ new_path: 'a.go', old_path: 'a.go', new_file: false, deleted_file: false, renamed_file: false, diff });
+    const withPosition = (position: object) => [
+      { id: 'd1', individual_note: false, notes: [note(1, 'Why?', { position: { new_path: 'a.go', old_path: 'a.go', ...base, ...position } })] },
+    ];
+    const load = async (position: object, extra: Array<[string, unknown]> = []) => {
+      const { glab } = fakeGlab([
+        ['/discussions', withPosition(position)],
+        ['/versions/1', { id: 1, diffs: [fileDiff(oldDiff)] }],
+        ['/versions/2', { id: 2, diffs: [fileDiff(newDiff)] }],
+        ['/versions', [version(2, 'h2'), version(1, 'h1')]],
+        ['/diffs', [fileDiff(newDiff)]],
+        ...extra,
+        ['markdown', { html: '<p>x</p>' }],
+        [mrPath, { title: 't', web_url: 'https://gitlab.com/acme/platform/storefront/-/merge_requests/482', source_branch: 'f', target_branch: 'main', author: { username: 'casper' } }],
+      ]);
+      return (await new GlabGitLab(glab).loadPullRequest(ref)).threads[0]!;
+    };
+
+    it('shows the code of the version the comment was made on, not the latest push', async () => {
+      const thread = await load({ new_line: 2 });
+      expect(thread.diffHunk).toBe('@@ -1,2 +1,2 @@\n keep\n+commented line');
+    });
+
+    it('shows the line a reviewer commented on when it was deleted', async () => {
+      const removed = '@@ -1,3 +1,2 @@\n keep\n-gone line\n tail\n';
+      const { glab } = fakeGlab([
+        ['/discussions', withPosition({ old_line: 2, new_line: null })],
+        ['/versions/1', { id: 1, diffs: [fileDiff(removed)] }],
+        ['/versions', [version(1, 'h1')]],
+        ['markdown', { html: '<p>x</p>' }],
+        [mrPath, { title: 't', web_url: 'https://gitlab.com/acme/platform/storefront/-/merge_requests/482', source_branch: 'f', target_branch: 'main', author: { username: 'casper' } }],
+      ]);
+      const thread = (await new GlabGitLab(glab).loadPullRequest(ref)).threads[0]!;
+      expect(thread.line).toBe(2);
+      expect(thread.diffHunk).toBe('@@ -1,3 +1,2 @@\n keep\n-gone line');
+    });
+
+    it('falls back to the current diff when the version is unknown', async () => {
+      const thread = await load({ new_line: 3, head_sha: 'unknown' });
+      expect(thread.diffHunk).toBe('@@ -1,3 +1,3 @@\n keep\n+unrelated new line\n+commented line');
+    });
+  });
 });

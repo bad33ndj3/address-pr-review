@@ -53,7 +53,24 @@ interface GlNote {
   system: boolean;
   resolvable: boolean;
   resolved?: boolean;
-  position?: { new_path?: string | null; old_path?: string | null; new_line?: number | null; old_line?: number | null } | null;
+  position?: GlPosition | null;
+}
+
+interface GlPosition {
+  new_path?: string | null;
+  old_path?: string | null;
+  new_line?: number | null;
+  old_line?: number | null;
+  base_sha?: string | null;
+  start_sha?: string | null;
+  head_sha?: string | null;
+}
+
+interface GlVersion {
+  id: number;
+  head_commit_sha: string;
+  base_commit_sha: string;
+  start_commit_sha: string;
 }
 
 interface GlDiscussion {
@@ -62,23 +79,39 @@ interface GlDiscussion {
   notes: GlNote[];
 }
 
+interface GlDiff {
+  new_path: string;
+  old_path: string;
+  new_file: boolean;
+  deleted_file: boolean;
+  renamed_file: boolean;
+  diff: string;
+}
+
 const toUser = (user: GlUser | null | undefined): User | null =>
   user ? { login: user.username, name: user.name ?? null, avatarUrl: user.avatar_url ?? '' } : null;
 
 const escapeHtml = (text: string): string =>
   text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
-/** Like GitHub's diffHunk: the hunk around a new-side line, cut off at that line. Empty when the line isn't in the diff. */
-export function hunkUpTo(patch: string | null, newLine: number | null): string {
-  if (!patch || !newLine) return '';
+/**
+ * Like GitHub's diffHunk: the hunk around a line, cut off at that line. The `new` side counts the lines after the
+ * change (added and context lines), the `old` side the lines before it (deleted and context lines), so a comment on a
+ * deleted line finds it. Empty when the line isn't in the diff.
+ */
+export function hunkUpTo(patch: string | null, lineNumber: number | null, side: 'new' | 'old' = 'new'): string {
+  if (!patch || !lineNumber) return '';
+  const skipped = side === 'new' ? '-' : '+';
+  const header = side === 'new' ? /^@@ -\d+(?:,\d+)? \+(\d+)/ : /^@@ -(\d+)/;
   for (const hunk of patch.split(/^(?=@@ )/m)) {
-    const start = Number(/^@@ -\d+(?:,\d+)? \+(\d+)/.exec(hunk)?.[1]);
+    const start = Number(header.exec(hunk)?.[1]);
     if (!start) continue;
     const lines = hunk.replace(/\n$/, '').split('\n');
     let line = start - 1;
     for (let i = 1; i < lines.length; i++) {
-      if (!lines[i]!.startsWith('-')) line++;
-      if (line === newLine && !lines[i]!.startsWith('-')) return lines.slice(0, i + 1).join('\n');
+      if (lines[i]!.startsWith('\\')) continue;
+      if (!lines[i]!.startsWith(skipped)) line++;
+      if (line === lineNumber && !lines[i]!.startsWith(skipped)) return lines.slice(0, i + 1).join('\n');
     }
   }
   return '';
@@ -86,6 +119,27 @@ export function hunkUpTo(patch: string | null, newLine: number | null): string {
 
 const project = (ref: PrRef): string => encodeURIComponent(`${ref.owner}/${ref.repo}`);
 const mrPath = (ref: PrRef): string => `projects/${project(ref)}/merge_requests/${ref.number}`;
+
+/** Per diff version, the patch of each file by its old and new path. */
+type VersionPatches = Map<number, Map<string, string | null>>;
+
+const versionOf = (versions: GlVersion[], position: GlPosition): GlVersion | undefined =>
+  versions.find(
+    (v) => v.head_commit_sha === position.head_sha && v.start_commit_sha === position.start_sha && v.base_commit_sha === position.base_sha,
+  );
+
+/**
+ * The diff context of a discussion: the code of the diff version the comment was made on (a later push shifts lines),
+ * on the side it was made on. A comment on a deleted line has only an old line. The latest diff is the fallback.
+ */
+function contextHunk(position: GlPosition, versions: { list: GlVersion[]; patches: VersionPatches }, latest: Map<string, string | null>): string {
+  const version = versionOf(versions.list, position);
+  const path = position.new_path ?? position.old_path ?? '';
+  const patch = version ? versions.patches.get(version.id)?.get(path) : latest.get(path);
+  if (version && patch === undefined) return '';
+  const [line, side] = position.new_line ? [position.new_line, 'new' as const] : [position.old_line ?? null, 'old' as const];
+  return hunkUpTo(patch ?? null, line, side);
+}
 
 export class GlabGitLab implements GitHub {
   constructor(private readonly glab: GlabRunner = runGlab) {}
@@ -139,6 +193,10 @@ export class GlabGitLab implements GitHub {
       this.listFiles(ref).catch((): FilePatch[] => []),
     ]);
     const patches = new Map(files.map((file) => [file.path, file.patch]));
+    const versionPatches = await this.versionPatches(
+      ref,
+      discussions.flatMap((d) => (d.notes[0]?.position ? [d.notes[0].position] : [])),
+    );
 
     const html = await this.renderAll(
       ref,
@@ -172,7 +230,7 @@ export class GlabGitLab implements GitHub {
         originalLine: position.new_line ?? position.old_line ?? null,
         isOutdated: false,
         isResolved: notes.every((note) => !note.resolvable || note.resolved === true),
-        diffHunk: hunkUpTo(patches.get(position.new_path ?? '') ?? null, position.new_line ?? null),
+        diffHunk: contextHunk(position, versionPatches, patches),
         comments: notes.map(toComment),
       });
     }
@@ -199,6 +257,29 @@ export class GlabGitLab implements GitHub {
     };
   }
 
+  /** Diffs of the versions the discussions were made on. Empty when versions can't be read: the latest diff is used then. */
+  private async versionPatches(ref: PrRef, positions: GlPosition[]): Promise<{ list: GlVersion[]; patches: VersionPatches }> {
+    const wanted = positions.filter((p) => p.head_sha);
+    if (wanted.length === 0) return { list: [], patches: new Map() };
+    const list = await this.paginate<GlVersion>(ref, `${mrPath(ref)}/versions`).catch((): GlVersion[] => []);
+    const ids = new Set(wanted.flatMap((p) => versionOf(list, p)?.id ?? []));
+    const patches: VersionPatches = new Map();
+    await Promise.all(
+      [...ids].map(async (id) => {
+        const version = await this.api<{ diffs: GlDiff[] }>(ref, `${mrPath(ref)}/versions/${id}`).catch(() => null);
+        if (!version) return;
+        const files = new Map<string, string | null>();
+        for (const file of version.diffs) {
+          const patch = file.diff ? file.diff.replace(/\n$/, '') : null;
+          files.set(file.old_path, patch);
+          files.set(file.new_path, patch);
+        }
+        patches.set(id, files);
+      }),
+    );
+    return { list: list.filter((v) => patches.has(v.id)), patches };
+  }
+
   private async renderAll(ref: PrRef, notes: GlNote[]): Promise<Map<number, string>> {
     const html = new Map<number, string>();
     const queue = [...notes];
@@ -212,10 +293,7 @@ export class GlabGitLab implements GitHub {
   }
 
   async listFiles(ref: PrRef): Promise<FilePatch[]> {
-    const diffs = await this.paginate<{ new_path: string; old_path: string; new_file: boolean; deleted_file: boolean; renamed_file: boolean; diff: string }>(
-      ref,
-      `${mrPath(ref)}/diffs`,
-    );
+    const diffs = await this.paginate<GlDiff>(ref, `${mrPath(ref)}/diffs`);
     return diffs.map((file) => {
       const patch = file.diff ? file.diff.replace(/\n$/, '') : null;
       const lines = patch?.split('\n') ?? [];
