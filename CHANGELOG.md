@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- GitLab merge requests work too, through the [GitLab CLI](https://gitlab.com/gitlab-org/cli) (`glab`). Pass a merge request URL to `feedback --pr`, or run it on a branch whose `origin` remote is on GitLab. Resolvable discussions show up as threads, with their diff context, and posting replies in the discussion and resolving it work as on GitHub.
+- GitLab merge requests work too, through the [GitLab CLI](https://gitlab.com/gitlab-org/cli) (`glab`). Pass a merge request URL to `feedback --pr`, or run it on a branch whose `origin` remote is on GitLab. Resolvable discussions show up as threads, with their diff context, and posting replies in the discussion and resolving it work as on GitHub. Every `glab` call goes to the host of the merge request URL, not the checkout's, and a reply is only posted after the merge request URL was looked up, so a failure there can no longer lead to a double post. A discussion shows the code of the diff version it was made on, and for a deleted line that line.
 
 ## 0.9.0
 
