@@ -35,6 +35,17 @@ describe('parseMrUrl', () => {
       repo: 'backend',
       number: 10208,
       provider: 'gitlab',
+      host: 'gitlab.com',
+    });
+  });
+
+  it('keeps the host of the merge request URL', () => {
+    expect(parseMrUrl('https://git.example.com:8443/acme/storefront/-/merge_requests/7')).toEqual({
+      owner: 'acme',
+      repo: 'storefront',
+      number: 7,
+      provider: 'gitlab',
+      host: 'git.example.com:8443',
     });
   });
 
@@ -98,4 +109,31 @@ describe('GlabGitLab', () => {
     await new GlabGitLab(glab).resolveThread(ref, 'd-open');
     expect(calls[0]).toEqual(['api', '-X', 'PUT', `${mrPath}/discussions/d-open`, '-F', 'resolved=true']);
   });
+
+  describe('self-hosted instance', () => {
+    const hosted = { ...ref, host: 'git.example.com' };
+
+    it('sends every glab api call to the host of the merge request URL', async () => {
+      const { calls, glab } = fakeGlab([['/discussions/d-open/notes', { id: 9 }], ...routes]);
+      const gitlab = new GlabGitLab(glab);
+      await gitlab.loadPullRequest(hosted);
+      await gitlab.replyToThread(hosted, 2, 'Done');
+      await gitlab.createComment(hosted, 'Hi');
+      await gitlab.resolveThread(hosted, 'd-open');
+      await gitlab.searchMentionable(hosted, 'vi').catch(() => {});
+      expect(calls.length).toBeGreaterThan(5);
+      for (const args of calls) expect(args.slice(0, 3), args.join(' ')).toEqual(['api', '--hostname', 'git.example.com']);
+    });
+
+    it('keeps the host when resolving a merge request URL', async () => {
+      const { glab } = fakeGlab([]);
+      expect(await new GlabGitLab(glab).resolvePr('https://git.example.com/acme/platform/-/merge_requests/3')).toMatchObject({ host: 'git.example.com' });
+    });
+
+    it('reads the host from the project when only a number is given', async () => {
+      const { glab } = fakeGlab([['projects/:id', { path_with_namespace: 'acme/storefront', web_url: 'https://git.example.com/acme/storefront' }]]);
+      expect(await new GlabGitLab(glab).resolvePr('12')).toEqual({ owner: 'acme', repo: 'storefront', number: 12, provider: 'gitlab', host: 'git.example.com' });
+    });
+  });
+
 });

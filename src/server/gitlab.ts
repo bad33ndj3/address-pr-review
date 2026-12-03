@@ -34,9 +34,9 @@ export function runGlab(args: string[]): Promise<string> {
 }
 
 export function parseMrUrl(input: string): PrRef | null {
-  const match = /^https?:\/\/[^/]+\/(.+)\/([^/]+)\/-\/merge_requests\/(\d+)/.exec(input);
+  const match = /^https?:\/\/([^/]+)\/(.+)\/([^/]+)\/-\/merge_requests\/(\d+)/.exec(input);
   if (!match) return null;
-  return { owner: match[1]!, repo: match[2]!, number: Number(match[3]), provider: 'gitlab' };
+  return { owner: match[2]!, repo: match[3]!, number: Number(match[4]), provider: 'gitlab', host: match[1]! };
 }
 
 interface GlUser {
@@ -100,8 +100,10 @@ export class GlabGitLab implements GitHub {
       if (fromUrl) return fromUrl;
       const iid = /^!?(\d+)$/.exec(input)?.[1];
       if (!iid) throw new GlabError(`Could not read "${input}" as a merge request number or URL.`);
-      const repo = JSON.parse(await this.glab(['api', 'projects/:id'])) as { path_with_namespace: string };
-      return parseMrUrl(`https://x/${repo.path_with_namespace}/-/merge_requests/${iid}`)!;
+      // Only a number: the checkout decides the host, so read it from the project and keep it from here on.
+      const repo = JSON.parse(await this.glab(['api', 'projects/:id'])) as { path_with_namespace: string; web_url: string };
+      const host = /^https?:\/\/([^/]+)/.exec(repo.web_url)?.[1] ?? 'gitlab.com';
+      return parseMrUrl(`https://${host}/${repo.path_with_namespace}/-/merge_requests/${iid}`)!;
     }
     const mr = JSON.parse(await this.glab(['mr', 'view', '-F', 'json'])) as { web_url: string };
     const ref = parseMrUrl(mr.web_url);
@@ -109,14 +111,19 @@ export class GlabGitLab implements GitHub {
     return ref;
   }
 
-  private async api<T>(path: string): Promise<T> {
-    return JSON.parse(await this.glab(['api', path])) as T;
+  /** Runs `glab api`, always against the host from the merge request URL: the checkout's own host may be another instance. */
+  private call(ref: PrRef, args: string[]): Promise<string> {
+    return this.glab(['api', ...(ref.host ? ['--hostname', ref.host] : []), ...args]);
   }
 
-  private async paginate<T>(path: string): Promise<T[]> {
+  private async api<T>(ref: PrRef, path: string): Promise<T> {
+    return JSON.parse(await this.call(ref, [path])) as T;
+  }
+
+  private async paginate<T>(ref: PrRef, path: string): Promise<T[]> {
     const all: T[] = [];
     for (let page = 1; ; page++) {
-      const items = await this.api<T[]>(`${path}${path.includes('?') ? '&' : '?'}per_page=100&page=${page}`);
+      const items = await this.api<T[]>(ref, `${path}${path.includes('?') ? '&' : '?'}per_page=100&page=${page}`);
       all.push(...items);
       if (items.length < 100) return all;
     }
@@ -125,9 +132,10 @@ export class GlabGitLab implements GitHub {
   async loadPullRequest(ref: PrRef): Promise<PullRequest> {
     const [mr, discussions, files] = await Promise.all([
       this.api<{ title: string; web_url: string; source_branch: string; target_branch: string; author: GlUser; assignees?: GlUser[]; reviewers?: GlUser[] }>(
+        ref,
         mrPath(ref),
       ),
-      this.paginate<GlDiscussion>(`${mrPath(ref)}/discussions`),
+      this.paginate<GlDiscussion>(ref, `${mrPath(ref)}/discussions`),
       this.listFiles(ref).catch((): FilePatch[] => []),
     ]);
     const patches = new Map(files.map((file) => [file.path, file.patch]));
@@ -205,6 +213,7 @@ export class GlabGitLab implements GitHub {
 
   async listFiles(ref: PrRef): Promise<FilePatch[]> {
     const diffs = await this.paginate<{ new_path: string; old_path: string; new_file: boolean; deleted_file: boolean; renamed_file: boolean; diff: string }>(
+      ref,
       `${mrPath(ref)}/diffs`,
     );
     return diffs.map((file) => {
@@ -221,17 +230,17 @@ export class GlabGitLab implements GitHub {
   }
 
   async searchMentionable(ref: PrRef, query: string): Promise<User[]> {
-    const users = await this.api<GlUser[]>(`projects/${project(ref)}/users?search=${encodeURIComponent(query)}&per_page=10`);
+    const users = await this.api<GlUser[]>(ref, `projects/${project(ref)}/users?search=${encodeURIComponent(query)}&per_page=10`);
     return users.map((user) => toUser(user)!);
   }
 
   async renderMarkdown(ref: PrRef, text: string): Promise<string> {
-    const out = await this.glab(['api', '-X', 'POST', 'markdown', '-f', `text=${text}`, '-F', 'gfm=true', '-f', `project=${ref.owner}/${ref.repo}`]);
+    const out = await this.call(ref, ['-X', 'POST', 'markdown', '-f', `text=${text}`, '-F', 'gfm=true', '-f', `project=${ref.owner}/${ref.repo}`]);
     return (JSON.parse(out) as { html: string }).html;
   }
 
   async replyToThread(ref: PrRef, commentId: number, body: string): Promise<string> {
-    const discussions = await this.paginate<GlDiscussion>(`${mrPath(ref)}/discussions`);
+    const discussions = await this.paginate<GlDiscussion>(ref, `${mrPath(ref)}/discussions`);
     const discussion = discussions.find((d) => d.notes.some((note) => note.id === commentId));
     if (!discussion) throw new GlabError(`No discussion on ${ref.owner}/${ref.repo}!${ref.number} contains note ${commentId}.`);
     return this.postNote(ref, `${mrPath(ref)}/discussions/${discussion.id}/notes`, body);
@@ -242,12 +251,12 @@ export class GlabGitLab implements GitHub {
   }
 
   async resolveThread(ref: PrRef, threadId: string): Promise<void> {
-    await this.glab(['api', '-X', 'PUT', `${mrPath(ref)}/discussions/${threadId}`, '-F', 'resolved=true']);
+    await this.call(ref, ['-X', 'PUT', `${mrPath(ref)}/discussions/${threadId}`, '-F', 'resolved=true']);
   }
 
   private async postNote(ref: PrRef, path: string, body: string): Promise<string> {
-    const note = JSON.parse(await this.glab(['api', '-X', 'POST', path, '-f', `body=${body}`])) as { id: number };
-    const mr = await this.api<{ web_url: string }>(mrPath(ref));
+    const note = JSON.parse(await this.call(ref, ['-X', 'POST', path, '-f', `body=${body}`])) as { id: number };
+    const mr = await this.api<{ web_url: string }>(ref, mrPath(ref));
     return `${mr.web_url}#note_${note.id}`;
   }
 }

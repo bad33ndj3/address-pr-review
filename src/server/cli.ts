@@ -54,7 +54,7 @@ function detectProvider(pr: string | undefined): Provider {
 function feedbackSummary(pr: PullRequest) {
   const person = (user: { login: string } | null) => user?.login ?? 'ghost';
   return {
-    pr: { owner: pr.owner, repo: pr.repo, number: pr.number, ...(pr.provider ? { provider: pr.provider } : {}), title: pr.title, url: pr.url, author: person(pr.author) },
+    pr: { owner: pr.owner, repo: pr.repo, number: pr.number, ...(pr.provider ? { provider: pr.provider } : {}), ...(pr.host ? { host: pr.host } : {}), title: pr.title, url: pr.url, author: person(pr.author) },
     threads: pr.threads
       .filter((thread) => !thread.isResolved)
       .map((thread) => ({
