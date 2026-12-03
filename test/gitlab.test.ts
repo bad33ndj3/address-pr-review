@@ -136,4 +136,13 @@ describe('GlabGitLab', () => {
     });
   });
 
+  it('looks up the merge request URL before posting, so a failed lookup cannot cause a double post', async () => {
+    const lookupFails = routes.map(([fragment, body]): [string, unknown] => [fragment, body]).filter(([fragment]) => fragment !== mrPath);
+    const { calls, glab } = fakeGlab([['/discussions/d-open/notes', { id: 9 }], ...lookupFails]);
+    const gitlab = new GlabGitLab(glab);
+    await expect(gitlab.replyToThread(ref, 2, 'Done')).rejects.toThrow();
+    await expect(gitlab.createComment(ref, 'Hi')).rejects.toThrow();
+    expect(calls.filter((args) => args.includes('POST'))).toEqual([]);
+  });
+
 });

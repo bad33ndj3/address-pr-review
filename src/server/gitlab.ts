@@ -240,23 +240,28 @@ export class GlabGitLab implements GitHub {
   }
 
   async replyToThread(ref: PrRef, commentId: number, body: string): Promise<string> {
+    const mrUrl = await this.mrUrl(ref);
     const discussions = await this.paginate<GlDiscussion>(ref, `${mrPath(ref)}/discussions`);
     const discussion = discussions.find((d) => d.notes.some((note) => note.id === commentId));
     if (!discussion) throw new GlabError(`No discussion on ${ref.owner}/${ref.repo}!${ref.number} contains note ${commentId}.`);
-    return this.postNote(ref, `${mrPath(ref)}/discussions/${discussion.id}/notes`, body);
+    return this.postNote(ref, mrUrl, `${mrPath(ref)}/discussions/${discussion.id}/notes`, body);
   }
 
-  createComment(ref: PrRef, body: string): Promise<string> {
-    return this.postNote(ref, `${mrPath(ref)}/notes`, body);
+  async createComment(ref: PrRef, body: string): Promise<string> {
+    return this.postNote(ref, await this.mrUrl(ref), `${mrPath(ref)}/notes`, body);
   }
 
   async resolveThread(ref: PrRef, threadId: string): Promise<void> {
     await this.call(ref, ['-X', 'PUT', `${mrPath(ref)}/discussions/${threadId}`, '-F', 'resolved=true']);
   }
 
-  private async postNote(ref: PrRef, path: string, body: string): Promise<string> {
+  private async mrUrl(ref: PrRef): Promise<string> {
+    return (await this.api<{ web_url: string }>(ref, mrPath(ref))).web_url;
+  }
+
+  /** The URL is looked up by the caller before posting: a failure after the post would make a retry post the reply twice. */
+  private async postNote(ref: PrRef, mrUrl: string, path: string, body: string): Promise<string> {
     const note = JSON.parse(await this.call(ref, ['-X', 'POST', path, '-f', `body=${body}`])) as { id: number };
-    const mr = await this.api<{ web_url: string }>(ref, mrPath(ref));
-    return `${mr.web_url}#note_${note.id}`;
+    return `${mrUrl}#note_${note.id}`;
   }
 }
